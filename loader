@@ -1,0 +1,1471 @@
+-- Siklus berurutan: PANEN (60 dtk, atau sampai inventori 200) -> JUAL -> BELI (instan, tanpa timer) -> TANAM -> ulang.
+-- Tahan banting: error di satu fase diulang dari fase yang sama, aksi macet dijalankan ulang oleh watchdog,
+-- respawn ditunggu, teleport yang tidak sampai diulang, dan karakter digerakkan sedikit kalau diam terlalu lama.
+-- Remote: terukur dari rekaman (Plant_RE, BuySeedStock, Sell_Inventory). Panen: ProximityPrompt "Collect".
+-- NPC Sam (beli) dan Steven (jual): disimpulkan dari urutan waktu di rekaman, belum dikonfirmasi.
+-- Pembaca data (Seed_Shop, Plant_Name/Numbers, Important.Data.Owner, Plant_Locations): dari skrip pihak ketiga, BELUM terukur.
+-- Hitungan inventori: tool dengan "kg" di namanya (disimpulkan dari screenshot hotbar), BELUM terukur. Shovel: tidak ada.
+-- Semua aksi butuh jangkauan (temuan tes manual): skrip teleport dulu.
+
+local Players = game:GetService("Players")
+local RS = game:GetService("ReplicatedStorage")
+local UIS = game:GetService("UserInputService")
+local LP = Players.LocalPlayer
+
+local CONFIG = {
+    enable = { harvest = true, sell = true, buy = true, plant = true },
+
+    -- Urutan siklus
+    harvestSec = 60,           -- lama fase panen
+    inventoryMax = 200,        -- inventori segini = fase panen berhenti, langsung jual
+    buyTeleport = "auto",      -- "auto" = coba tanpa teleport, otomatis pindah ke teleport jika server menolak; true = selalu teleport; false = tidak pernah
+    buyExpensiveFirst = true,  -- jika Sheckles terbatas, bibit termahal dibeli lebih dulu (harga harus terbaca; belum terukur)
+    buySweeps = 3,             -- maks sapuan beli per fase (stok dibaca ulang tiap sapuan; berhenti jika stok tidak berkurang)
+    plantSec = 60,             -- batas waktu fase tanam setelah beli (selesai lebih awal jika bibit habis atau tanaman = maxPlants; 0 = fase dilewati)
+    sellRetries = 3,           -- percobaan jual jika Sheckles tidak berubah
+
+    seedsToBuy = "ALL",        -- "ALL" = baca UI toko, atau daftar nama, mis. {"Carrot"}
+    buyBlindCount = 5,         -- jumlah beli per bibit per sapuan kalau seedsToBuy berupa daftar nama
+    buyCallDelay = 0,          -- jeda antar pembelian (0 = instan)
+    seedPriority = {},         -- urutan tanam, mis. {"Carrot"}; kosong = bibit pertama yang ada
+    maxPlants = 100,
+    plantY = 0.1355,           -- terukur dari rekaman
+    plantArgsMode = "auto",    -- "auto" | "numbers" (x,y,z,nama) | "vector" (Vector3,nama)
+
+    -- Teleport (semua belum dikalibrasi)
+    plantTeleport = true,
+    plantStandOffset = Vector3.new(0, 3, 0),
+    plantTeleportWait = 0.15,
+    npcSeed = "Sam",           -- Workspace.NPCS.<nama>.HumanoidRootPart
+    npcSell = "Steven",
+    npcStandOffset = CFrame.new(0, 0, -4), -- berdiri 4 stud di depan NPC (arah depan belum diukur)
+    npcTeleportWait = 0.3,
+    harvestTeleport = "auto",  -- "auto" = coba panen tanpa teleport, otomatis pindah ke teleport jika server menolak; true = selalu; false = tidak pernah
+    harvestReach = 10,         -- teleport ke tanaman jika lebih jauh dari ini (stud)
+    harvestTeleportWait = 0.1,
+    teleportTolerance = 15,    -- teleport dianggap gagal jika posisi akhir lebih jauh dari ini (stud)
+
+    plantDelaySec = 0.4,       -- belum dikalibrasi
+    harvestDelaySec = 0,
+    harvestJitterSec = 0,
+    harvestScanSec = 1.0,      -- jeda cek ulang saat belum ada tanaman matang
+    harvestRefireSec = 1.5,    -- prompt yang sama tidak dipicu lagi sebelum jeda ini (belum dikalibrasi)
+    harvestBurst = 5,          -- beri jeda satu frame tiap sekian panen dalam satu burst (belum dikalibrasi)
+
+    -- Ketahanan (belum dikalibrasi)
+    stallSec = 25,             -- tidak ada aktivitas selama ini = watchdog menjalankan ulang dari fase yang sama
+    idleNudgeSec = 30,         -- karakter diam selama ini = bergerak sedikit
+    maxStepErrors = 5,         -- error berturut-turut di satu fase sebelum fase itu dilewati
+}
+
+-- Bersihkan UI dan koneksi dari run sebelumnya
+if _G.AutoGardenCleanup then pcall(_G.AutoGardenCleanup) end
+
+local runId = {}
+_G.AutoGardenRun = runId   -- menjalankan ulang skrip otomatis menghentikan loop lama
+_G.AutoGardenStop = false
+local function alive() return _G.AutoGardenRun == runId and not _G.AutoGardenStop end
+
+local stats = { buy = 0, plant = 0, harvest = 0, sell = 0 }
+
+local phase, phaseEnd = "MULAI", nil
+local function setPhase(name, endClock)
+    phase = name
+    phaseEnd = endClock
+end
+
+-- Denyut aktivitas: setiap tw() memperbarui lastBeat. Watchdog memakai ini untuk mendeteksi aksi macet.
+local lastBeat = os.clock()
+local function tw(sec)
+    lastBeat = os.clock()
+    return task.wait(sec)
+end
+
+local function sleep(sec)       -- jeda yang ikut menandai aktivitas (dipakai fase kerja)
+    local t = 0
+    while t < sec and alive() do
+        local step = math.min(0.25, sec - t)
+        tw(step)
+        t = t + step
+    end
+end
+
+local function rawSleep(sec)    -- jeda yang TIDAK menandai aktivitas (dipakai UI dan watchdog)
+    local t = 0
+    while t < sec and alive() do
+        local step = math.min(0.25, sec - t)
+        task.wait(step)
+        t = t + step
+    end
+end
+
+----------------------------------------------------------------
+-- UI dan log
+----------------------------------------------------------------
+local LOG_MAX = 250
+local COLORS = {
+    info = Color3.fromRGB(225, 225, 225),
+    ok   = Color3.fromRGB(120, 220, 130),
+    warn = Color3.fromRGB(255, 200, 90),
+    err  = Color3.fromRGB(255, 110, 110),
+    code = Color3.fromRGB(130, 175, 255),
+}
+
+local logs, nextOrder, showCode = {}, 1, false
+local ui = { ok = false }
+local conns = {}
+
+local function fmtEntry(e)
+    local s = ("[%s] %s"):format(os.date("%H:%M:%S", e.t), e.text)
+    if e.count > 1 and not e.noCount then s = s .. " (x" .. e.count .. ")" end
+    if e.code then s = "kode> " .. s end
+    return s
+end
+
+local function makeLabel(e)
+    local l = Instance.new("TextLabel")
+    l.BackgroundTransparency = 1
+    l.Size = UDim2.new(1, -6, 0, 0)
+    l.AutomaticSize = Enum.AutomaticSize.Y
+    l.TextXAlignment = Enum.TextXAlignment.Left
+    l.TextYAlignment = Enum.TextYAlignment.Top
+    l.TextWrapped = true
+    l.Font = e.code and Enum.Font.Code or Enum.Font.GothamMedium
+    l.TextSize = 12
+    l.TextColor3 = COLORS[e.level] or COLORS.info
+    l.LayoutOrder = e.order
+    l.Text = fmtEntry(e)
+    l.Parent = ui.scroll
+    e.label = l
+end
+
+local function nearBottom()
+    local s = ui.scroll
+    return s.CanvasPosition.Y + s.AbsoluteWindowSize.Y >= s.AbsoluteCanvasSize.Y - 40
+end
+
+local function scrollDown()
+    task.delay(0.05, function()
+        if ui.scroll and ui.scroll.Parent then ui.scroll.CanvasPosition = Vector2.new(0, 100000) end
+    end)
+end
+
+local function render()
+    for _, e in ipairs(logs) do
+        if e.label then e.label:Destroy() e.label = nil end
+    end
+    for _, e in ipairs(logs) do
+        if not e.code or showCode then makeLabel(e) end
+    end
+    scrollDown()
+end
+
+-- level: "info" | "ok" | "warn" | "err" | "code". Entri dengan key sama di 4 baris terakhir digabung (xN).
+local function log(level, key, text, opts)
+    local isCode = level == "code"
+    local now = os.time()
+    local wasNear = ui.ok and nearBottom()
+
+    local window = (opts and opts.window) or 4  -- seberapa jauh ke belakang mencari baris yang bisa digabung
+    for i = #logs, math.max(1, #logs - window + 1), -1 do
+        local e = logs[i]
+        if e.key == key and e.level == level then
+            e.count = e.count + 1
+            e.text = text
+            e.t = now
+            e.order = nextOrder
+            nextOrder = nextOrder + 1
+            table.remove(logs, i)
+            logs[#logs + 1] = e
+            if e.label then
+                e.label.Text = fmtEntry(e)
+                e.label.LayoutOrder = e.order
+            end
+            if wasNear then scrollDown() end
+            return
+        end
+    end
+
+    local e = { level = level, key = key, text = text, count = 1, t = now, order = nextOrder, code = isCode, noCount = opts and opts.noCount or false }
+    nextOrder = nextOrder + 1
+    logs[#logs + 1] = e
+    if ui.ok then
+        if not isCode or showCode then makeLabel(e) end
+    else
+        print("[auto_garden] " .. fmtEntry(e)) -- UI tidak tersedia: cetak ke console
+    end
+    if #logs > LOG_MAX then
+        local old = table.remove(logs, 1)
+        if old.label then old.label:Destroy() end
+    end
+    if wasNear then scrollDown() end
+end
+
+local function buildUi()
+    local TweenService = game:GetService("TweenService")
+    local GLASS = 0.32  -- transparansi panel: 0 = pekat, 1 = transparan penuh (turunkan jika teks sulit dibaca)
+    local W, H, TITLE = 340, 250, 40
+
+    local gui = Instance.new("ScreenGui")
+    gui.Name = "AutoGardenUI"
+    gui.ResetOnSpawn = false
+    gui.DisplayOrder = 999
+    gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+
+    local parented = false
+    local candidates = {}
+    if gethui then
+        local ok, h = pcall(gethui)
+        if ok and h then candidates[#candidates + 1] = h end
+    end
+    local okCg, cg = pcall(function() return game:GetService("CoreGui") end)
+    if okCg and cg then candidates[#candidates + 1] = cg end
+    candidates[#candidates + 1] = LP:WaitForChild("PlayerGui")
+    for _, parent in ipairs(candidates) do
+        local ok = pcall(function() gui.Parent = parent end)
+        if ok and gui.Parent == parent then parented = true break end
+    end
+    if not parented then error("tidak ada parent UI yang bisa dipakai") end
+
+    -- Tepi kaca: garis putih tipis, terang di sudut atas-kiri dan bawah-kanan, redup di tengah
+    local function stroke(parent, thickness, soft)
+        local s = Instance.new("UIStroke")
+        s.Thickness = thickness
+        s.Color = Color3.new(1, 1, 1)
+        s.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+        s.Parent = parent
+        local g = Instance.new("UIGradient")
+        g.Rotation = 45
+        g.Transparency = NumberSequence.new({
+            NumberSequenceKeypoint.new(0, math.min(1, 0.1 + soft)),
+            NumberSequenceKeypoint.new(0.5, math.min(1, 0.8 + soft)),
+            NumberSequenceKeypoint.new(1, math.min(1, 0.35 + soft)),
+        })
+        g.Parent = s
+    end
+
+    local function corner(parent, r)
+        local c = Instance.new("UICorner")
+        c.CornerRadius = r
+        c.Parent = parent
+    end
+
+    local frame = Instance.new("Frame")
+    frame.Size = UDim2.fromOffset(W, H)
+    frame.Position = UDim2.fromOffset(12, 60)
+    frame.BackgroundColor3 = Color3.fromRGB(16, 18, 24)
+    frame.BackgroundTransparency = GLASS
+    frame.BorderSizePixel = 0
+    frame.Active = true
+    frame.ClipsDescendants = true
+    frame.Parent = gui
+    corner(frame, UDim.new(0, 24))
+    stroke(frame, 1.3, 0)
+
+    -- Kilau diagonal di atas panel (dibuat pertama supaya berada di bawah isi)
+    local sheen = Instance.new("Frame")
+    sheen.BackgroundColor3 = Color3.new(1, 1, 1)
+    sheen.BorderSizePixel = 0
+    sheen.Size = UDim2.fromScale(1, 1)
+    sheen.Parent = frame
+    corner(sheen, UDim.new(0, 24))
+    local sg = Instance.new("UIGradient")
+    sg.Rotation = 60
+    sg.Transparency = NumberSequence.new({
+        NumberSequenceKeypoint.new(0, 0.78),
+        NumberSequenceKeypoint.new(0.35, 0.93),
+        NumberSequenceKeypoint.new(0.7, 0.97),
+        NumberSequenceKeypoint.new(1, 0.9),
+    })
+    sg.Parent = sheen
+
+    local title = Instance.new("Frame")
+    title.Size = UDim2.new(1, 0, 0, TITLE)
+    title.BackgroundTransparency = 1
+    title.Active = true
+    title.Parent = frame
+
+    local dot = Instance.new("Frame")
+    dot.Size = UDim2.fromOffset(9, 9)
+    dot.Position = UDim2.new(0, 16, 0.5, -4)
+    dot.BackgroundColor3 = Color3.fromRGB(52, 199, 89)
+    dot.BorderSizePixel = 0
+    dot.Parent = title
+    corner(dot, UDim.new(1, 0))
+
+    local titleText = Instance.new("TextLabel")
+    titleText.BackgroundTransparency = 1
+    titleText.Position = UDim2.fromOffset(32, 0)
+    titleText.Size = UDim2.new(1, -80, 1, 0)
+    titleText.TextXAlignment = Enum.TextXAlignment.Left
+    titleText.Font = Enum.Font.GothamBold
+    titleText.TextSize = 14
+    titleText.TextColor3 = Color3.new(1, 1, 1)
+    titleText.Text = "Auto Garden"
+    titleText.Parent = title
+
+    local minBtn = Instance.new("TextButton")
+    minBtn.AnchorPoint = Vector2.new(1, 0.5)
+    minBtn.Size = UDim2.fromOffset(26, 26)
+    minBtn.Position = UDim2.new(1, -12, 0.5, 0)
+    minBtn.BackgroundColor3 = Color3.new(1, 1, 1)
+    minBtn.BackgroundTransparency = 0.85
+    minBtn.BorderSizePixel = 0
+    minBtn.AutoButtonColor = false
+    minBtn.Font = Enum.Font.GothamBold
+    minBtn.TextSize = 16
+    minBtn.TextColor3 = Color3.new(1, 1, 1)
+    minBtn.Text = "–"
+    minBtn.Parent = title
+    corner(minBtn, UDim.new(1, 0))
+    stroke(minBtn, 1, 0.3)
+
+    local body = Instance.new("Frame")
+    body.BackgroundTransparency = 1
+    body.Position = UDim2.fromOffset(0, TITLE)
+    body.Size = UDim2.new(1, 0, 1, -TITLE)
+    body.Parent = frame
+
+    -- Kapsul statistik
+    local statsPill = Instance.new("Frame")
+    statsPill.Position = UDim2.fromOffset(12, 0)
+    statsPill.Size = UDim2.new(1, -24, 0, 24)
+    statsPill.BackgroundColor3 = Color3.new(1, 1, 1)
+    statsPill.BackgroundTransparency = 0.88
+    statsPill.BorderSizePixel = 0
+    statsPill.Parent = body
+    corner(statsPill, UDim.new(1, 0))
+    stroke(statsPill, 1, 0.3)
+
+    local statsLabel = Instance.new("TextLabel")
+    statsLabel.BackgroundTransparency = 1
+    statsLabel.Size = UDim2.fromScale(1, 1)
+    statsLabel.Font = Enum.Font.GothamMedium
+    statsLabel.TextSize = 12
+    statsLabel.TextColor3 = Color3.fromRGB(230, 230, 235)
+    statsLabel.Text = "beli 0  ·  tanam 0  ·  panen 0  ·  jual 0"
+    statsLabel.Parent = statsPill
+
+    -- Toggle bergaya iOS untuk log kode
+    local row = Instance.new("TextButton")
+    row.BackgroundTransparency = 1
+    row.Text = ""
+    row.AutoButtonColor = false
+    row.Position = UDim2.fromOffset(12, 32)
+    row.Size = UDim2.new(1, -24 - 88, 0, 24)
+    row.Parent = body
+
+    local track = Instance.new("Frame")
+    track.Size = UDim2.fromOffset(40, 22)
+    track.Position = UDim2.new(0, 0, 0.5, -11)
+    track.BackgroundColor3 = Color3.new(1, 1, 1)
+    track.BackgroundTransparency = 0.82
+    track.BorderSizePixel = 0
+    track.Parent = row
+    corner(track, UDim.new(1, 0))
+    stroke(track, 1, 0.3)
+
+    local knob = Instance.new("Frame")
+    knob.Size = UDim2.fromOffset(18, 18)
+    knob.Position = UDim2.new(0, 2, 0.5, -9)
+    knob.BackgroundColor3 = Color3.new(1, 1, 1)
+    knob.BorderSizePixel = 0
+    knob.Parent = track
+    corner(knob, UDim.new(1, 0))
+
+    local rowLabel = Instance.new("TextLabel")
+    rowLabel.BackgroundTransparency = 1
+    rowLabel.Position = UDim2.fromOffset(50, 0)
+    rowLabel.Size = UDim2.new(1, -50, 1, 0)
+    rowLabel.TextXAlignment = Enum.TextXAlignment.Left
+    rowLabel.Font = Enum.Font.GothamMedium
+    rowLabel.TextSize = 12
+    rowLabel.TextColor3 = Color3.fromRGB(235, 235, 240)
+    rowLabel.Text = "Tampilkan log kode"
+    rowLabel.Parent = row
+
+    -- Tombol Hentikan (dengan konfirmasi)
+    local stopBtn = Instance.new("TextButton")
+    stopBtn.AnchorPoint = Vector2.new(1, 0)
+    stopBtn.Position = UDim2.new(1, -12, 0, 32)
+    stopBtn.Size = UDim2.fromOffset(76, 24)
+    stopBtn.BackgroundColor3 = Color3.fromRGB(255, 69, 58)
+    stopBtn.BackgroundTransparency = 0.45
+    stopBtn.BorderSizePixel = 0
+    stopBtn.AutoButtonColor = false
+    stopBtn.Font = Enum.Font.GothamBold
+    stopBtn.TextSize = 11
+    stopBtn.TextColor3 = Color3.new(1, 1, 1)
+    stopBtn.Text = "Hentikan"
+    stopBtn.Parent = body
+    corner(stopBtn, UDim.new(1, 0))
+    stroke(stopBtn, 1, 0.3)
+
+    -- Area log
+    local scroll = Instance.new("ScrollingFrame")
+    scroll.Position = UDim2.fromOffset(10, 62)
+    scroll.Size = UDim2.new(1, -20, 1, -72)
+    scroll.BackgroundColor3 = Color3.new(0, 0, 0)
+    scroll.BackgroundTransparency = 0.55
+    scroll.BorderSizePixel = 0
+    scroll.ScrollBarThickness = 3
+    scroll.ScrollBarImageColor3 = Color3.fromRGB(220, 220, 230)
+    scroll.ScrollingDirection = Enum.ScrollingDirection.Y
+    scroll.CanvasSize = UDim2.new(0, 0, 0, 0)
+    scroll.AutomaticCanvasSize = Enum.AutomaticSize.Y
+    scroll.Parent = body
+    corner(scroll, UDim.new(0, 14))
+    stroke(scroll, 1, 0.55)
+    local layout = Instance.new("UIListLayout")
+    layout.SortOrder = Enum.SortOrder.LayoutOrder
+    layout.Padding = UDim.new(0, 3)
+    layout.Parent = scroll
+    local pad = Instance.new("UIPadding")
+    pad.PaddingLeft = UDim.new(0, 8)
+    pad.PaddingTop = UDim.new(0, 6)
+    pad.PaddingBottom = UDim.new(0, 6)
+    pad.Parent = scroll
+
+    -- Dialog konfirmasi (menutupi seluruh panel)
+    local overlay = Instance.new("Frame")
+    overlay.Size = UDim2.fromScale(1, 1)
+    overlay.BackgroundColor3 = Color3.new(0, 0, 0)
+    overlay.BackgroundTransparency = 0.4
+    overlay.BorderSizePixel = 0
+    overlay.Active = true
+    overlay.Visible = false
+    overlay.ZIndex = 10
+    overlay.Parent = frame
+    corner(overlay, UDim.new(0, 24))
+
+    local card = Instance.new("Frame")
+    card.AnchorPoint = Vector2.new(0.5, 0.5)
+    card.Position = UDim2.fromScale(0.5, 0.5)
+    card.Size = UDim2.fromOffset(260, 118)
+    card.BackgroundColor3 = Color3.fromRGB(30, 32, 40)
+    card.BackgroundTransparency = 0.1
+    card.BorderSizePixel = 0
+    card.ZIndex = 11
+    card.Parent = overlay
+    corner(card, UDim.new(0, 18))
+    stroke(card, 1.2, 0)
+
+    local cardText = Instance.new("TextLabel")
+    cardText.BackgroundTransparency = 1
+    cardText.Position = UDim2.fromOffset(14, 10)
+    cardText.Size = UDim2.new(1, -28, 0, 54)
+    cardText.TextWrapped = true
+    cardText.TextXAlignment = Enum.TextXAlignment.Left
+    cardText.TextYAlignment = Enum.TextYAlignment.Top
+    cardText.Font = Enum.Font.GothamMedium
+    cardText.TextSize = 12
+    cardText.TextColor3 = Color3.fromRGB(240, 240, 245)
+    cardText.Text = "Hentikan skrip?\nSemua fase berhenti. Untuk menjalankan lagi, eksekusi ulang skrip."
+    cardText.ZIndex = 12
+    cardText.Parent = card
+
+    local cancelBtn = Instance.new("TextButton")
+    cancelBtn.Position = UDim2.fromOffset(14, 76)
+    cancelBtn.Size = UDim2.fromOffset(104, 30)
+    cancelBtn.BackgroundColor3 = Color3.new(1, 1, 1)
+    cancelBtn.BackgroundTransparency = 0.82
+    cancelBtn.BorderSizePixel = 0
+    cancelBtn.AutoButtonColor = false
+    cancelBtn.Font = Enum.Font.GothamBold
+    cancelBtn.TextSize = 12
+    cancelBtn.TextColor3 = Color3.new(1, 1, 1)
+    cancelBtn.Text = "Batal"
+    cancelBtn.ZIndex = 12
+    cancelBtn.Parent = card
+    corner(cancelBtn, UDim.new(1, 0))
+
+    local yesBtn = Instance.new("TextButton")
+    yesBtn.AnchorPoint = Vector2.new(1, 0)
+    yesBtn.Position = UDim2.new(1, -14, 0, 76)
+    yesBtn.Size = UDim2.fromOffset(120, 30)
+    yesBtn.BackgroundColor3 = Color3.fromRGB(255, 69, 58)
+    yesBtn.BackgroundTransparency = 0.25
+    yesBtn.BorderSizePixel = 0
+    yesBtn.AutoButtonColor = false
+    yesBtn.Font = Enum.Font.GothamBold
+    yesBtn.TextSize = 12
+    yesBtn.TextColor3 = Color3.new(1, 1, 1)
+    yesBtn.Text = "Ya, hentikan"
+    yesBtn.ZIndex = 12
+    yesBtn.Parent = card
+    corner(yesBtn, UDim.new(1, 0))
+
+    stopBtn.MouseButton1Click:Connect(function()
+        if alive() then overlay.Visible = true end
+    end)
+    cancelBtn.MouseButton1Click:Connect(function()
+        overlay.Visible = false
+    end)
+    yesBtn.MouseButton1Click:Connect(function()
+        overlay.Visible = false
+        _G.AutoGardenStop = true  -- tampilan "dihentikan" diatur oleh pembaru UI di bawah
+    end)
+
+    local tweenInfo = TweenInfo.new(0.2, Enum.EasingStyle.Quint, Enum.EasingDirection.Out)
+    row.MouseButton1Click:Connect(function()
+        showCode = not showCode
+        TweenService:Create(knob, tweenInfo, {
+            Position = showCode and UDim2.new(1, -20, 0.5, -9) or UDim2.new(0, 2, 0.5, -9),
+        }):Play()
+        TweenService:Create(track, tweenInfo, {
+            BackgroundColor3 = showCode and Color3.fromRGB(52, 199, 89) or Color3.new(1, 1, 1),
+            BackgroundTransparency = showCode and 0.1 or 0.82,
+        }):Play()
+        render()
+    end)
+
+    local minimized = false
+    minBtn.MouseButton1Click:Connect(function()
+        minimized = not minimized
+        body.Visible = not minimized
+        if minimized then overlay.Visible = false end
+        minBtn.Text = minimized and "+" or "–"
+        TweenService:Create(frame, tweenInfo, {
+            Size = minimized and UDim2.fromOffset(W, TITLE) or UDim2.fromOffset(W, H),
+        }):Play()
+    end)
+
+    -- Geser lewat judul (mouse atau sentuh)
+    local dragging, dragStart, startPos = false, nil, nil
+    title.InputBegan:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+            dragging, dragStart, startPos = true, input.Position, frame.Position
+            input.Changed:Connect(function()
+                if input.UserInputState == Enum.UserInputState.End then dragging = false end
+            end)
+        end
+    end)
+    conns[#conns + 1] = UIS.InputChanged:Connect(function(input)
+        if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+            local d = input.Position - dragStart
+            frame.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + d.X, startPos.Y.Scale, startPos.Y.Offset + d.Y)
+        end
+    end)
+
+    ui.gui, ui.scroll, ui.stats, ui.title, ui.dot, ui.stopBtn = gui, scroll, statsLabel, titleText, dot, stopBtn
+    ui.ok = true
+end
+
+local okUi, errUi = pcall(buildUi)
+if not okUi then
+    warn("[auto_garden] UI gagal dibuat: " .. tostring(errUi) .. ". Log dicetak ke console.")
+end
+
+_G.AutoGardenCleanup = function()
+    for _, c in ipairs(conns) do pcall(function() c:Disconnect() end) end
+    if ui.gui then pcall(function() ui.gui:Destroy() end) end
+end
+
+----------------------------------------------------------------
+-- Util
+----------------------------------------------------------------
+local warned = {}
+local function warnOnce(key, msg)
+    if warned[key] then return end
+    warned[key] = true
+    log("warn", "w:" .. key, msg)
+    warn("[auto_garden] " .. msg)
+end
+
+local function fmtArgs(...)
+    local t = {}
+    for i = 1, select("#", ...) do
+        local v = select(i, ...)
+        t[i] = type(v) == "string" and ("%q"):format(v) or tostring(v)
+    end
+    return table.concat(t, ", ")
+end
+
+local function fmtV(v) return ("%.1f, %.1f, %.1f"):format(v.X, v.Y, v.Z) end
+
+local function charPos()
+    local c = LP.Character
+    if not c then return nil end
+    local ok, cf = pcall(function() return c:GetPivot() end)
+    return ok and cf.Position or nil
+end
+
+-- Tunggu karakter hidup dan lengkap (setelah mati/respawn). true jika siap.
+local function ensureChar(timeout)
+    local t0 = os.clock()
+    local announced = false
+    while alive() and os.clock() - t0 < (timeout or 10) do
+        local c = LP.Character
+        local hum = c and c:FindFirstChildOfClass("Humanoid")
+        if c and hum and hum.Health > 0 and c:FindFirstChild("HumanoidRootPart") then return true end
+        if not announced then
+            announced = true
+            log("warn", "char:wait", "Karakter belum siap (mati atau respawn), menunggu...")
+        end
+        tw(0.25)
+    end
+    return false
+end
+
+-- Teleport dengan verifikasi posisi. Mengulang sampai 3 kali jika posisi akhir terlalu jauh dari tujuan.
+local function teleportCF(cf, waitSec)
+    for attempt = 1, 3 do
+        if not ensureChar(10) then return false end
+        local c = LP.Character
+        local ok = pcall(function() c:PivotTo(cf) end)
+        if ok then
+            log("code", "c:tp", "Teleport ke (" .. fmtV(cf.Position) .. ")")
+            tw(math.max(waitSec or 0, 0.1))
+            local p = charPos()
+            if p and (p - cf.Position).Magnitude <= CONFIG.teleportTolerance then return true end
+            log("code", "c:tpretry", "Posisi belum sesuai setelah teleport, ulangi (percobaan " .. attempt .. ")")
+        end
+    end
+    log("warn", "tp:fail", "Teleport tidak sampai setelah 3 percobaan, lanjut dari posisi sekarang")
+    return false
+end
+
+-- Remote
+local GE = RS:FindFirstChild("GameEvents")
+local function getRemote(name)
+    local r = GE and GE:FindFirstChild(name)
+    if r and (r:IsA("RemoteEvent") or r:IsA("RemoteFunction")) then return r end
+    warnOnce("remote_" .. name, "remote tidak ditemukan: GameEvents." .. name .. " (game mungkin update)")
+    return nil
+end
+local R = { buy = getRemote("BuySeedStock"), plant = getRemote("Plant_RE"), sell = getRemote("Sell_Inventory") }
+
+local function fire(remote, ...)
+    local ok, err = pcall(function(...) remote:FireServer(...) end, ...)
+    if ok then
+        log("code", "c:fire:" .. remote.Name, ("%s:FireServer(%s)"):format(remote.Name, fmtArgs(...)))
+    else
+        log("err", "e:fire:" .. remote.Name, "Panggilan ke " .. remote.Name .. " gagal")
+        log("code", "c:fireerr:" .. remote.Name, remote.Name .. " error: " .. tostring(err))
+    end
+    return ok
+end
+
+-- NPC
+local function npcCF(name)
+    local folder = workspace:FindFirstChild("NPCS")
+    local npc = folder and folder:FindFirstChild(name)
+    local hrp = npc and npc:FindFirstChild("HumanoidRootPart")
+    if not hrp then
+        warnOnce("npc_" .. name, "NPC tidak ditemukan: Workspace.NPCS." .. name .. ".HumanoidRootPart (mungkin belum termuat, dekati area-nya sekali)")
+        return nil
+    end
+    return hrp.CFrame * CONFIG.npcStandOffset
+end
+
+-- Farm milik sendiri
+local myFarm
+local function getFarm()
+    if myFarm and myFarm.Parent then return myFarm end
+    myFarm = nil
+    local farms = workspace:FindFirstChild("Farm")
+    if not farms then return nil end
+    for _, f in ipairs(farms:GetChildren()) do
+        local imp = f:FindFirstChild("Important")
+        local data = imp and imp:FindFirstChild("Data")
+        local owner = data and data:FindFirstChild("Owner")
+        if owner and owner.Value == LP.Name then myFarm = f return f end
+    end
+    return nil
+end
+local function important() local f = getFarm() return f and f:FindFirstChild("Important") end
+local function plantsFolder() local i = important() return i and i:FindFirstChild("Plants_Physical") end
+local function plantLocations() local i = important() return i and i:FindFirstChild("Plant_Locations") end
+
+local function sheckles()
+    local ls = LP:FindFirstChild("leaderstats")
+    return ls and ls:FindFirstChild("Sheckles")
+end
+
+-- Hitung isi inventori: tool hasil panen bernama seperti "Carrot [0.23kg]" (disimpulkan dari screenshot, belum terukur)
+local function inventoryCount()
+    local n = 0
+    for _, root in ipairs({ LP:FindFirstChild("Backpack"), LP.Character }) do
+        if root then
+            for _, t in ipairs(root:GetChildren()) do
+                if t:IsA("Tool") and t.Name:lower():find("[%d%.]+%s*kg") then n = n + 1 end
+            end
+        end
+    end
+    return n
+end
+
+-- Toko: baca stok dari UI
+local function readShopStock()
+    local gui = LP:FindFirstChild("PlayerGui")
+    local shop = gui and gui:FindFirstChild("Seed_Shop")
+    if not shop then return nil end
+    local list, n = {}, 0
+    for _, d in ipairs(shop:GetDescendants()) do
+        if d.Name == "Stock_Text" and d:IsA("TextLabel") then
+            local item = d.Parent and d.Parent.Parent
+            local stock = tonumber(d.Text:match("%d+"))
+            if item and stock then list[item.Name] = stock n = n + 1 end
+        end
+    end
+    if n == 0 then return nil end
+    return list
+end
+
+-- Bibit di inventori
+local function priorityRank(name)
+    for i, n in ipairs(CONFIG.seedPriority) do if n == name then return i end end
+    return #CONFIG.seedPriority + 1
+end
+
+local function findSeed()
+    local bestTool, bestName, bestRank
+    local fbTool, fbName
+    for _, root in ipairs({ LP:FindFirstChild("Backpack"), LP.Character }) do
+        if root then
+            for _, t in ipairs(root:GetChildren()) do
+                if t:IsA("Tool") then
+                    local pn, num = t:FindFirstChild("Plant_Name"), t:FindFirstChild("Numbers")
+                    if pn and num then
+                        if (tonumber(num.Value) or 0) > 0 and type(pn.Value) == "string" then
+                            local rank = priorityRank(pn.Value)
+                            if not bestRank or rank < bestRank then bestTool, bestName, bestRank = t, pn.Value, rank end
+                        end
+                    elseif not fbTool then
+                        -- TEBAKAN, belum terukur: nama tool seperti "Carrot Seed [X3]"
+                        local nm = t.Name:match("^(.-)%s+[Ss]eed")
+                        local cnt = tonumber(t.Name:match("%[X(%d+)%]")) or 1
+                        if nm and nm ~= "" and cnt > 0 then fbTool, fbName = t, nm end
+                    end
+                end
+            end
+        end
+    end
+    if bestTool then return bestTool, bestName end
+    if fbTool then
+        warnOnce("seedfb", "bibit dibaca dari nama tool (tebakan, belum terukur): " .. fbTool.Name .. " -> " .. fbName)
+        return fbTool, fbName
+    end
+    return nil
+end
+
+local function noSeedDiag()
+    local names = {}
+    for _, root in ipairs({ LP:FindFirstChild("Backpack"), LP.Character }) do
+        if root then
+            for _, t in ipairs(root:GetChildren()) do
+                if t:IsA("Tool") and #names < 15 then
+                    local kids = {}
+                    for _, c in ipairs(t:GetChildren()) do kids[#kids + 1] = c.Name end
+                    names[#names + 1] = t.Name .. "{" .. table.concat(kids, ",") .. "}"
+                end
+            end
+        end
+    end
+    warnOnce("noseed" .. math.floor(os.clock() / 60),
+        "tidak ada bibit terbaca di inventori. Tool yang ada: " .. (#names > 0 and table.concat(names, " | ") or "(kosong)"))
+end
+
+-- Ringkasan bibit di inventori untuk log, mis. "Tomato x3, Carrot x47" (dari nama tool "Tomato Seed [X3]")
+local function seedSummary()
+    local counts, order = {}, {}
+    for _, root in ipairs({ LP:FindFirstChild("Backpack"), LP.Character }) do
+        if root then
+            for _, t in ipairs(root:GetChildren()) do
+                if t:IsA("Tool") then
+                    local nm = t.Name:match("^(.-)%s+[Ss]eed")
+                    if nm and nm ~= "" then
+                        local cnt = tonumber(t.Name:match("%[[Xx](%d+)%]")) or 1
+                        if not counts[nm] then
+                            counts[nm] = 0
+                            order[#order + 1] = nm
+                        end
+                        counts[nm] = counts[nm] + cnt
+                    end
+                end
+            end
+        end
+    end
+    if #order == 0 then return "tidak ada" end
+    local parts = {}
+    for i, nm in ipairs(order) do
+        if i > 12 then parts[#parts + 1] = "..." break end
+        parts[#parts + 1] = nm .. " x" .. counts[nm]
+    end
+    return table.concat(parts, ", ")
+end
+
+local function randomPoint()
+    local loc = plantLocations()
+    if not loc then return nil end
+    local parts = {}
+    for _, p in ipairs(loc:GetChildren()) do if p:IsA("BasePart") then parts[#parts + 1] = p end end
+    if #parts == 0 then return nil end
+    local p = parts[math.random(#parts)]
+    local c, s = p.Position, p.Size
+    return Vector3.new(c.X + (math.random() - 0.5) * s.X * 0.9, CONFIG.plantY, c.Z + (math.random() - 0.5) * s.Z * 0.9)
+end
+
+local function promptPos(p)
+    local par = p.Parent
+    if par and par:IsA("BasePart") then return par.Position end
+    if par and par:IsA("Attachment") then return par.WorldPosition end
+    local m = p:FindFirstAncestorOfClass("Model")
+    if m then return m:GetPivot().Position end
+    return nil
+end
+
+local function ripePrompts()
+    local pf = plantsFolder()
+    local list = {}
+    if not pf then return list end
+    for _, d in ipairs(pf:GetDescendants()) do
+        if d:IsA("ProximityPrompt") and d.Enabled and d.ActionText == "Collect" then
+            list[#list + 1] = d
+            if #list >= 300 then break end
+        end
+    end
+    return list
+end
+
+----------------------------------------------------------------
+-- Fase PANEN (sampai deadline, atau inventori penuh). Sistem burst: pindah ke satu titik, panen semua dalam jangkauan.
+-- Mengembalikan "penuh" atau "waktu".
+----------------------------------------------------------------
+-- nil = belum diketahui (mode "auto"), true = server butuh jarak (teleport), false = bisa panen dari jauh
+local harvestNeedsTp = nil
+if CONFIG.harvestTeleport == true then harvestNeedsTp = true
+elseif CONFIG.harvestTeleport == false then harvestNeedsTp = false end
+
+local harvestRun = 0
+
+local function harvestPhase(deadline)
+    harvestRun = harvestRun + 1
+    local runKey = "harvest#" .. harvestRun
+    local phaseTotal = 0
+    local inv = inventoryCount()
+    log("code", "c:inv", ("Inventori: %d/%d"):format(inv, CONFIG.inventoryMax))
+    if inv >= CONFIG.inventoryMax then
+        log("warn", "inv:full", "Inventori penuh (" .. inv .. "/" .. CONFIG.inventoryMax .. "), langsung ke tempat jual")
+        return "penuh"
+    end
+
+    local fired = setmetatable({}, { __mode = "k" })  -- prompt -> waktu terakhir dipicu
+    while alive() and os.clock() < deadline do
+        -- kumpulkan prompt matang yang tidak sedang cooldown, lengkap dengan posisinya
+        local todo, now = {}, os.clock()
+        for _, p in ipairs(ripePrompts()) do
+            if now - (fired[p] or 0) >= CONFIG.harvestRefireSec then
+                local pp = promptPos(p)
+                if pp then todo[#todo + 1] = { p = p, pos = pp } end
+            end
+        end
+
+        if #todo == 0 then
+            sleep(math.min(CONFIG.harvestScanSec, math.max(0, deadline - os.clock())))
+        else
+            -- Uji sekali (mode "auto"): panen prompt yang jauh tanpa teleport, lalu cek lewat inventori atau prompt yang hilang
+            if harvestNeedsTp == nil then
+                local cp0 = charPos()
+                local limit = math.min(5, CONFIG.inventoryMax - inv)
+                local far = {}
+                if cp0 and limit > 0 then
+                    for _, t in ipairs(todo) do
+                        if (t.pos - cp0).Magnitude > CONFIG.harvestReach + 5 then
+                            far[#far + 1] = t
+                            if #far >= limit then break end
+                        end
+                    end
+                end
+                if #far > 0 then
+                    local invBefore, nTrial = inv, 0
+                    for _, t in ipairs(far) do
+                        if t.p.Parent and t.p.Enabled then
+                            fired[t.p] = os.clock()
+                            if pcall(fireproximityprompt, t.p) then nTrial = nTrial + 1 end
+                        end
+                    end
+                    tw(0.6)  -- beri waktu server memproses
+                    inv = inventoryCount()
+                    local gone = 0
+                    for _, t in ipairs(far) do
+                        if not (t.p.Parent and t.p.Enabled) then gone = gone + 1 end
+                    end
+                    if nTrial > 0 then
+                        if inv > invBefore or gone > 0 then
+                            harvestNeedsTp = false
+                            stats.harvest = stats.harvest + nTrial
+                            phaseTotal = phaseTotal + nTrial
+                            log("ok", "harvest:notp", "Panen tanpa teleport berhasil, teleport tidak dipakai untuk panen")
+                        else
+                            harvestNeedsTp = true
+                            log("warn", "harvest:needtp", "Server tidak memproses panen dari jauh (inventori dan prompt tidak berubah), panen memakai teleport mulai sekarang")
+                        end
+                    end
+                    log("code", "c:inv", ("Inventori: %d/%d"):format(inv, CONFIG.inventoryMax))
+                    if inv >= CONFIG.inventoryMax then
+                        log("warn", "inv:full", "Inventori penuh (" .. inv .. "/" .. CONFIG.inventoryMax .. "), langsung ke tempat jual")
+                        return "penuh"
+                    end
+                    todo = {}  -- susun ulang daftar di putaran berikutnya (prompt uji sedang cooldown)
+                end
+            end
+
+            while #todo > 0 and alive() and os.clock() < deadline do
+                if not ensureChar(10) then break end
+                local noTp = (harvestNeedsTp == false)
+
+                -- mode teleport: ambil prompt terdekat, pindah hanya jika di luar jangkauan
+                local cp = charPos()
+                local best, bestD
+                if not noTp then
+                    for _, t in ipairs(todo) do
+                        local d = cp and (t.pos - cp).Magnitude or 0
+                        if not bestD or d < bestD then best, bestD = t, d end
+                    end
+                    if cp and bestD > CONFIG.harvestReach then
+                        teleportCF(CFrame.new(best.pos + Vector3.new(0, 3, 0)), CONFIG.harvestTeleportWait)
+                        cp = charPos() or cp
+                    end
+                end
+
+                -- satu burst: tanpa teleport = semua prompt; mode teleport = target + yang dalam jangkauan
+                local burst, rest = {}, {}
+                for _, t in ipairs(todo) do
+                    if noTp or t == best or (cp and (t.pos - cp).Magnitude <= CONFIG.harvestReach) then
+                        burst[#burst + 1] = t
+                    else
+                        rest[#rest + 1] = t
+                    end
+                end
+                todo = rest
+
+                local room = CONFIG.inventoryMax - inv  -- sisa ruang inventori, supaya tidak melebihi batas
+                local n, sample = 0, nil
+                for _, t in ipairs(burst) do
+                    if not alive() or os.clock() >= deadline or n >= room then break end
+                    if t.p.Parent and t.p.Enabled then
+                        fired[t.p] = os.clock()
+                        if pcall(fireproximityprompt, t.p) then
+                            n = n + 1
+                            sample = sample or t.p
+                        end
+                        local d = CONFIG.harvestDelaySec + math.random() * CONFIG.harvestJitterSec
+                        if d > 0 then sleep(d) elseif n % CONFIG.harvestBurst == 0 then tw() end
+                    end
+                end
+                if n > 0 then
+                    stats.harvest = stats.harvest + n
+                    phaseTotal = phaseTotal + n
+                    log("ok", runKey, "Memanen tanaman: " .. phaseTotal .. " di fase ini", { window = 12, noCount = true })
+                    log("code", "c:harvest", "fireproximityprompt x" .. n .. " (contoh: " .. sample:GetFullName() .. ")")
+                end
+
+                tw(0.1)  -- jeda tiap burst: beri waktu server menambah item sebelum dihitung, sekaligus menjamin ada yield
+                inv = inventoryCount()
+                log("code", "c:inv", ("Inventori: %d/%d"):format(inv, CONFIG.inventoryMax))
+                if inv >= CONFIG.inventoryMax then
+                    log("warn", "inv:full", "Inventori penuh (" .. inv .. "/" .. CONFIG.inventoryMax .. "), langsung ke tempat jual")
+                    return "penuh"
+                end
+            end
+            tw()
+        end
+    end
+    return "waktu"
+end
+
+----------------------------------------------------------------
+-- Fase JUAL (teleport ke NPC penjual)
+----------------------------------------------------------------
+local function sellPhase(reason)
+    local cf = npcCF(CONFIG.npcSell)
+    if not cf then return end
+    log("info", "ph:sell", "Menuju " .. CONFIG.npcSell .. " untuk menjual (" .. reason .. ")")
+    teleportCF(cf, CONFIG.npcTeleportWait)
+    local sheck = sheckles()
+    for _ = 1, CONFIG.sellRetries do
+        if not alive() then return end
+        local before = sheck and sheck.Value
+        if fire(R.sell) then stats.sell = stats.sell + 1 end
+        tw(1)
+        if not sheck then
+            log("ok", "sell:ok", "Perintah jual dikirim (Sheckles tidak terbaca, hasil tidak bisa dicek)")
+            return
+        end
+        if sheck.Value ~= before then
+            log("ok", "sell:ok", "Menjual hasil panen (Sheckles " .. tostring(before) .. " -> " .. tostring(sheck.Value) .. ")")
+            return
+        end
+    end
+    log("warn", "sell:nochange", "Jual tidak mengubah Sheckles setelah " .. CONFIG.sellRetries ..
+        " percobaan: inventori kosong, atau posisi belum cukup dekat (coba ubah npcStandOffset)")
+end
+
+----------------------------------------------------------------
+-- Fase BELI (instan, tanpa timer; mencoba tanpa teleport lebih dulu)
+----------------------------------------------------------------
+local PRICE_SUFFIX = { k = 1e3, m = 1e6, b = 1e9, t = 1e12 }
+local PRICE_PATTERNS = {
+    "([%d%.]+)%s*([KkMmBbTt]?)%s*¢",
+    "¢%s*([%d%.]+)%s*([KkMmBbTt]?)",
+    "%$%s*([%d%.]+)%s*([KkMmBbTt]?)",
+}
+
+-- Format harga di UI toko BELUM terukur: dugaan "50¢", "¢50", atau "$50", dengan akhiran K/M/B/T.
+local function parsePrice(text)
+    local t = text:gsub(",", "")
+    for _, pat in ipairs(PRICE_PATTERNS) do
+        local num, suf = t:match(pat)
+        local v = tonumber(num)
+        if v and v > 0 then
+            if suf and suf ~= "" then v = v * (PRICE_SUFFIX[suf:lower()] or 1) end
+            return v
+        end
+    end
+    return nil
+end
+
+local function readShopPrices()
+    local prices = {}
+    local gui = LP:FindFirstChild("PlayerGui")
+    local shop = gui and gui:FindFirstChild("Seed_Shop")
+    if not shop then return prices end
+    for _, d in ipairs(shop:GetDescendants()) do
+        if d.Name == "Stock_Text" and d:IsA("TextLabel") then
+            local item = d.Parent and d.Parent.Parent
+            if item and not prices[item.Name] then
+                for _, x in ipairs(item:GetDescendants()) do
+                    if x:IsA("TextLabel") or x:IsA("TextButton") then
+                        local pr = parsePrice(x.Text)
+                        if pr then prices[item.Name] = pr break end
+                    end
+                end
+            end
+        end
+    end
+    return prices
+end
+
+-- Daftar beli: { nama, jumlah, harga atau nil }
+local function buyTargets()
+    local targets = {}
+    local prices = readShopPrices()
+    if CONFIG.seedsToBuy == "ALL" then
+        local stock = readShopStock()
+        if not stock then
+            warnOnce("shop", "stok toko tidak terbaca (PlayerGui.Seed_Shop/Stock_Text). Pakai seedsToBuy = {\"Carrot\"} sebagai gantinya.")
+        else
+            for name, n in pairs(stock) do
+                if n > 0 then targets[#targets + 1] = { name, math.min(n, 200), prices[name] } end
+            end
+        end
+    else
+        for _, name in ipairs(CONFIG.seedsToBuy) do targets[#targets + 1] = { name, CONFIG.buyBlindCount, prices[name] } end
+    end
+    table.sort(targets, function(a, b)
+        if CONFIG.buyExpensiveFirst then
+            if a[3] and b[3] and a[3] ~= b[3] then return a[3] > b[3] end
+            if (a[3] ~= nil) ~= (b[3] ~= nil) then return a[3] ~= nil end
+        end
+        return a[1] < b[1]
+    end)
+    return targets
+end
+
+local function stockTotal()
+    local stock = readShopStock()
+    if not stock then return nil end
+    local sum = 0
+    for _, n in pairs(stock) do sum = sum + n end
+    return sum
+end
+
+local function moneyNow()
+    local sh = sheckles()
+    return sh and tonumber(sh.Value) or nil
+end
+
+-- Satu sapuan: beli bibit yang ada stoknya dan terjangkau Sheckles, instan. Mengembalikan jumlah panggilan.
+-- Harga terbaca: jumlah dibatasi money / harga. Harga tidak terbaca: cek per 10 pembelian apakah Sheckles benar-benar berkurang.
+local function buySweep()
+    local count = 0
+    local money = moneyNow()
+    local skipped = {}
+    for _, t in ipairs(buyTargets()) do
+        if not alive() then break end
+        local name, want, price = t[1], t[2], t[3]
+        if money and price then
+            local afford = math.floor(money / price)
+            if afford < want then
+                if afford <= 0 then skipped[#skipped + 1] = name end
+                want = afford
+            end
+        end
+        local chunkStart = money
+        local broke = false
+        for i = 1, want do
+            if not alive() then return count end
+            if fire(R.buy, "Shop", name) then
+                stats.buy = stats.buy + 1
+                log("ok", "buy:" .. name, "Membeli bibit " .. name)
+            end
+            count = count + 1
+            if money and price then money = money - price end
+            if CONFIG.buyCallDelay > 0 then tw(CONFIG.buyCallDelay)
+            elseif count % 10 == 0 then tw() end
+            if money and not price and i % 10 == 0 then
+                tw(0.4)
+                local m = moneyNow()
+                if m and chunkStart and m >= chunkStart then
+                    broke = true
+                    break
+                end
+                chunkStart = m or chunkStart
+                money = m or money
+            end
+        end
+        if broke then
+            log("warn", "buy:broke2", "Sheckles tidak berkurang setelah membeli " .. name .. " (harga tidak terbaca), berhenti membeli: kemungkinan Sheckles tidak cukup")
+            break
+        end
+    end
+    if #skipped > 0 then
+        log("warn", "buy:broke", "Sheckles tidak cukup untuk: " .. table.concat(skipped, ", ") .. " (dilewati)")
+    end
+    return count
+end
+
+-- Ulangi sapuan sampai stok habis atau tidak ada kemajuan (stok tidak berkurang)
+local function buyAll()
+    for _ = 1, CONFIG.buySweeps do
+        if not alive() then return end
+        local before = stockTotal()
+        local calls = buySweep()
+        if calls == 0 or not before then return end  -- tidak ada yang terbeli, atau stok tidak terbaca: cukup satu sapuan
+        tw(0.3)
+        local after = stockTotal()
+        if not after or after >= before or after == 0 then return end
+    end
+end
+
+-- nil = belum diketahui (mode "auto"), true = server butuh jarak (teleport), false = bisa beli dari jauh
+local buyNeedsTp = nil
+if CONFIG.buyTeleport == true then buyNeedsTp = true
+elseif CONFIG.buyTeleport == false then buyNeedsTp = false end
+
+local function goToSeedNpc()
+    local cf = npcCF(CONFIG.npcSeed)
+    if not cf then return false end
+    log("info", "ph:buy", "Menuju " .. CONFIG.npcSeed .. " untuk membeli bibit (instan)")
+    teleportCF(cf, CONFIG.npcTeleportWait)
+    return true
+end
+
+local function shopPhase()
+    if buyNeedsTp == nil then
+        -- coba tanpa teleport, lalu verifikasi lewat stok toko atau Sheckles
+        local stock0, money0 = stockTotal(), moneyNow()
+        if stock0 == nil and money0 == nil then
+            buyNeedsTp = true
+            log("warn", "buy:noverify", "Pembelian tanpa teleport tidak bisa diverifikasi (stok dan Sheckles tidak terbaca), memakai teleport")
+        else
+            log("info", "ph:buy", "Membeli bibit tanpa teleport (instan)")
+            local calls = buySweep()
+            if calls == 0 then return end
+            tw(0.6)  -- beri waktu server memproses
+            local stock1, money1 = stockTotal(), moneyNow()
+            local worked = (stock0 and stock1 and stock1 < stock0) or (money0 and money1 and money1 < money0)
+            if worked then
+                buyNeedsTp = false
+                log("ok", "buy:notp", "Beli tanpa teleport berhasil, teleport tidak dipakai untuk beli")
+                buyAll()  -- sisa stok, jika ada
+                return
+            end
+            buyNeedsTp = true
+            log("warn", "buy:needtp", "Server tidak memproses pembelian dari jauh (stok dan Sheckles tidak berubah), beli memakai teleport mulai sekarang")
+        end
+    end
+    if buyNeedsTp then
+        if not goToSeedNpc() then return end
+    else
+        log("info", "ph:buy", "Membeli bibit tanpa teleport (instan)")
+    end
+    buyAll()
+end
+
+----------------------------------------------------------------
+-- Fase TANAM (opsional, plantSec > 0)
+----------------------------------------------------------------
+local plantMode = CONFIG.plantArgsMode ~= "auto" and CONFIG.plantArgsMode or nil
+local plantModes = CONFIG.plantArgsMode == "auto" and { "numbers", "vector" } or { CONFIG.plantArgsMode }
+local plantFailures = 0
+local plantedLast, plantRun = 0, 0
+
+local function firePlant(mode, pos, name)
+    if mode == "numbers" then return fire(R.plant, pos.X, pos.Y, pos.Z, name) end
+    return fire(R.plant, pos, name)
+end
+
+local function plantPhase(deadline)
+    local planted = 0
+    plantedLast = 0
+    plantRun = plantRun + 1
+    local runKey = "plant#" .. plantRun
+    local pf0 = plantsFolder()
+    log("info", "plant:start", ("Garden: %s/%d tanaman. Bibit di inventori: %s"):format(
+        pf0 and tostring(#pf0:GetChildren()) or "?", CONFIG.maxPlants, seedSummary()))
+    while alive() and os.clock() < deadline do
+        local pf = plantsFolder()
+        if not pf then
+            warnOnce("pf", "folder tanaman tidak ditemukan (Farm.<farm>.Important.Plants_Physical)")
+            return
+        end
+        if #pf:GetChildren() >= CONFIG.maxPlants then
+            log("info", "plant:cap", "Garden penuh (" .. #pf:GetChildren() .. "/" .. CONFIG.maxPlants .. "), " ..
+                (planted > 0 and ("berhenti setelah menanam " .. planted) or "tidak ada yang ditanam"))
+            return
+        end
+        local tool, name = findSeed()
+        if not tool then
+            if planted > 0 then
+                log("info", "plant:done", "Semua bibit sudah ditanam (" .. planted .. " tanaman), fase tanam selesai")
+            else
+                noSeedDiag()
+            end
+            return
+        end
+        local pos = randomPoint()
+        if not pos then warnOnce("loc", "lahan tanam tidak terbaca (Important.Plant_Locations)") return end
+
+        if ensureChar(10) then
+            local hum = LP.Character and LP.Character:FindFirstChildOfClass("Humanoid")
+            if hum and tool.Parent ~= LP.Character then pcall(function() hum:EquipTool(tool) end) tw(0.15) end
+            local moved = true
+            if CONFIG.plantTeleport then
+                moved = teleportCF(CFrame.new(pos + CONFIG.plantStandOffset), CONFIG.plantTeleportWait)
+            end
+            if moved then
+                local mode = plantMode or plantModes[(plantFailures % #plantModes) + 1]
+                local before = #pf:GetChildren()
+                if firePlant(mode, pos, name) then
+                    stats.plant = stats.plant + 1
+                    planted = planted + 1
+                    plantedLast = planted
+                    log("ok", runKey, ("Menanam: %d di fase ini (terakhir: %s), garden %d/%d"):format(
+                        planted, name, #pf:GetChildren(), CONFIG.maxPlants), { window = 12, noCount = true })
+                    if not plantMode then
+                        tw(1.5)
+                        if #pf:GetChildren() > before then
+                            plantMode = mode
+                            log("ok", "plant:mode", "Format tanam terkonfirmasi: " .. mode)
+                        else
+                            plantFailures = plantFailures + 1
+                            if plantFailures >= 4 then
+                                warnOnce("plantfail", "tanam belum menambah tanaman setelah " .. plantFailures ..
+                                    " percobaan. Cek: bibit benar-benar dipegang, posisi di dalam lahan, atau server menolak.")
+                            end
+                        end
+                    end
+                end
+            else
+                warnOnce("tp", "teleport ke lahan tidak sampai, dicoba lagi pada putaran berikutnya")
+            end
+        end
+        sleep(CONFIG.plantDelaySec)
+    end
+    if planted > 0 then
+        log("info", "plant:timeup", "Fase tanam selesai karena batas waktu (" .. planted .. " tanaman ditanam)")
+    end
+end
+
+----------------------------------------------------------------
+-- Siklus: status disimpan di luar thread, jadi error atau restart watchdog melanjutkan fase yang sama
+----------------------------------------------------------------
+local order = {}   -- diisi di bagian Mulai
+local state = { i = 1, deadline = nil, cycle = 1, started = false, errors = 0, sellReason = "waktu panen habis" }
+local PHASE_LABEL = { harvest = "PANEN", sell = "JUAL", buy = "BELI", plant = "TANAM" }
+
+local function phaseDuration(name)
+    if name == "harvest" then return CONFIG.harvestSec end
+    if name == "plant" then return CONFIG.plantSec end
+    return nil
+end
+
+local function advance()
+    state.i = state.i % #order + 1
+    state.deadline = nil
+    state.started = false
+    if state.i == 1 then state.cycle = state.cycle + 1 end
+end
+
+local function runStep()
+    local name = order[state.i]
+    local dur = phaseDuration(name)
+    if dur and not state.deadline then state.deadline = os.clock() + dur end
+
+    if state.started then
+        local sisa = state.deadline and (" (sisa " .. math.max(0, math.ceil(state.deadline - os.clock())) .. " detik)") or ""
+        log("warn", "resume", "Melanjutkan fase " .. PHASE_LABEL[name] .. sisa)
+    else
+        state.started = true
+        if state.i == 1 then log("info", "cycle", "Siklus ke-" .. state.cycle .. " dimulai") end
+        if name == "harvest" then
+            log("info", "ph:harvest", "Fase panen dimulai (" .. CONFIG.harvestSec .. " detik, atau sampai inventori " .. CONFIG.inventoryMax .. ")")
+        elseif name == "plant" then
+            log("info", "ph:plant", "Fase tanam dimulai (maks " .. CONFIG.plantSec .. " detik, selesai lebih awal jika bibit habis)")
+        end
+    end
+    setPhase(PHASE_LABEL[name], state.deadline)
+
+    if name == "harvest" then
+        state.sellReason = harvestPhase(state.deadline) == "penuh" and "inventori penuh" or "waktu panen habis"
+    elseif name == "sell" then
+        sellPhase(state.sellReason)
+    elseif name == "buy" then
+        shopPhase()
+    elseif name == "plant" then
+        plantPhase(state.deadline)
+        local pfE = plantsFolder()
+        log("info", "plant:end", ("Fase tanam selesai: %d ditanam, garden %s/%d"):format(
+            plantedLast, pfE and tostring(#pfE:GetChildren()) or "?", CONFIG.maxPlants))
+    end
+    advance()
+end
+
+local cycleDone = false
+local function cycleLoop()
+    while alive() do
+        local ok, err = pcall(runStep)
+        if ok then
+            state.errors = 0
+        else
+            state.errors = state.errors + 1
+            log("err", "e:step", "Error di fase " .. PHASE_LABEL[order[state.i]] .. " (" .. state.errors .. "/" .. CONFIG.maxStepErrors .. "), mengulang")
+            log("code", "c:steperr", "error: " .. tostring(err))
+            if state.errors >= CONFIG.maxStepErrors then
+                log("warn", "step:skip", "Fase " .. PHASE_LABEL[order[state.i]] .. " gagal terus, dilewati")
+                state.errors = 0
+                advance()
+            else
+                tw(1)
+            end
+        end
+        tw(0.1)
+    end
+    cycleDone = true
+end
+
+----------------------------------------------------------------
+-- Mulai
+----------------------------------------------------------------
+local missing = {}
+local function need(mod, ok, why)
+    if CONFIG.enable[mod] and not ok then CONFIG.enable[mod] = false missing[#missing + 1] = mod .. " (" .. why .. ")" end
+end
+need("buy", R.buy, "remote BuySeedStock")
+need("plant", R.plant, "remote Plant_RE")
+need("sell", R.sell, "remote Sell_Inventory")
+need("harvest", type(fireproximityprompt) == "function", "executor tidak punya fireproximityprompt")
+if #missing > 0 then
+    warn("[auto_garden] fase dimatikan: " .. table.concat(missing, "; "))
+    log("warn", "missing", "Fase dimatikan: " .. table.concat(missing, "; "))
+end
+
+for _, m in ipairs({ "harvest", "sell", "buy" }) do
+    if CONFIG.enable[m] then order[#order + 1] = m end
+end
+if CONFIG.enable.plant and CONFIG.plantSec > 0 then order[#order + 1] = "plant" end
+if not (CONFIG.enable.plant and CONFIG.plantSec > 0) then
+    local why = (CONFIG.plantSec <= 0) and "plantSec = 0" or "dimatikan (enable.plant false atau remote Plant_RE tidak ditemukan)"
+    log("warn", "plant:off", "Fase tanam TIDAK ada di urutan siklus: " .. why)
+end
+
+if #order == 0 then
+    log("err", "noph", "Tidak ada fase yang aktif di CONFIG.enable, skrip tidak berjalan")
+    warn("[auto_garden] tidak ada fase aktif")
+    return
+end
+log("ok", "start", "Skrip jalan. Urutan siklus: " .. table.concat(order, " -> "))
+
+-- Anti-idle bawaan Roblox (dikirim saat Roblox menganggap pemain idle)
+pcall(function()
+    local VU = game:GetService("VirtualUser")
+    conns[#conns + 1] = LP.Idled:Connect(function()
+        pcall(function()
+            VU:CaptureController()
+            VU:ClickButton2(Vector2.new())
+        end)
+    end)
+end)
+
+local cycleThread
+local function startCycle()
+    cycleDone = false
+    cycleThread = task.spawn(cycleLoop)
+end
+startCycle()
+
+-- Gerak sedikit, lalu kembali ke posisi semula
+local function nudge()
+    local c = LP.Character
+    local hum = c and c:FindFirstChildOfClass("Humanoid")
+    local root = c and c:FindFirstChild("HumanoidRootPart")
+    if not (hum and root and hum.Health > 0) then return end
+    local origin = root.Position
+    log("info", "nudge", "Bergerak sedikit supaya tidak dianggap idle")
+    pcall(function() hum:MoveTo(origin + Vector3.new(3, 0, 0)) end)
+    task.wait(0.5)
+    pcall(function() hum:MoveTo(origin) end)
+end
+
+-- Watchdog: (1) aksi macet = batalkan thread siklus dan jalankan ulang dari fase yang sama,
+-- (2) karakter diam terlalu lama = gerak sedikit.
+task.spawn(function()
+    local lastPos, lastMove = charPos(), os.clock()
+    while alive() do
+        rawSleep(2)
+        if not alive() then break end
+
+        if not cycleDone and os.clock() - lastBeat > CONFIG.stallSec then
+            log("warn", "stall", "Tidak ada aktivitas lebih dari " .. CONFIG.stallSec .. " detik, menjalankan ulang dari fase yang sama")
+            if pcall(task.cancel, cycleThread) then
+                startCycle()
+            else
+                log("code", "c:nocancel", "task.cancel tidak tersedia, thread lama dibiarkan")
+            end
+            lastBeat = os.clock()
+        end
+
+        local p = charPos()
+        if p and (not lastPos or (p - lastPos).Magnitude > 1) then
+            lastPos, lastMove = p, os.clock()
+        elseif p and os.clock() - lastMove > CONFIG.idleNudgeSec then
+            nudge()
+            lastPos, lastMove = charPos() or p, os.clock()
+        end
+    end
+end)
+
+-- Pembaru UI (memakai rawSleep supaya tidak menandai aktivitas siklus)
+task.spawn(function()
+    while alive() do
+        if ui.stats then
+            ui.stats.Text = ("beli %d  ·  tanam %d  ·  panen %d  ·  jual %d"):format(stats.buy, stats.plant, stats.harvest, stats.sell)
+        end
+        if ui.title then
+            local t = "Auto Garden · " .. phase
+            if phaseEnd then t = t .. " " .. math.max(0, math.ceil(phaseEnd - os.clock())) .. "s" end
+            ui.title.Text = t
+        end
+        rawSleep(1)
+    end
+    if _G.AutoGardenRun == runId then
+        log("warn", "stop", "Skrip dihentikan")
+        if ui.title then ui.title.Text = "Auto Garden · DIHENTIKAN" end
+        if ui.dot then ui.dot.BackgroundColor3 = Color3.fromRGB(255, 69, 58) end
+        if ui.stopBtn then ui.stopBtn.Text = "Berhenti" ui.stopBtn.BackgroundTransparency = 0.8 end
+    end
+end)
+
+print("[auto_garden] jalan. Hentikan: tombol Hentikan di panel, atau _G.AutoGardenStop = true")
